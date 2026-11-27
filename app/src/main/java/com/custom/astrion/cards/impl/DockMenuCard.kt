@@ -100,6 +100,9 @@ val LocalDockPath = androidx.compose.runtime.compositionLocalOf<List<String>?> {
 /** Device-level override for the index's tiles per row; 0 = the card's own. See UiConfig.dockColumns. */
 val LocalDockColumns = androidx.compose.runtime.compositionLocalOf { 0 }
 
+/** Device-level fixed tile height in dp; 0 = the card's own sizing. See UiConfig.dockTileHeight. */
+val LocalDockTileHeight = androidx.compose.runtime.compositionLocalOf { 0 }
+
 /**
  * Dock menu -- nested grids of large buttons for a remote in its cradle.
  *
@@ -165,7 +168,8 @@ class DockMenuCard : CardRenderer {
         // which is the cost of the card not being able to measure its siblings:
         // PageContent lays cards out in a LazyColumn, so vertical space is
         // unbounded and `weight` cannot claim what is left. Keep the two in sync.
-        val tall = config.int("button_height", 128)
+        val fixedH = LocalDockTileHeight.current
+        val tall = if (fixedH > 0) fixedH else config.int("button_height", 128)
         val compactH = config.int("button_height_compact", tall)
         // Stands in for the now-playing header on a submenu, so both levels put
         // their first row of buttons on the same line. Default matches the
@@ -198,7 +202,7 @@ class DockMenuCard : CardRenderer {
             // the bottom of the page. Moving the room indicator into the status
             // bar removed the whole bottom bar, so there is slack in BOTH cases
             // and a fixed height would leave a dead strip under the last row.
-            IndexGrid(menus, columns, if (compact) compactH else tall, fill = true, ctx)
+            IndexGrid(menus, columns, if (fixedH > 0) fixedH else if (compact) compactH else tall, fill = fixedH <= 0, ctx)
         } else {
             SubGrid(node, level, columns, tall, band, ctx)
         }

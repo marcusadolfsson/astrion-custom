@@ -387,6 +387,7 @@ fun Dashboard(
                 CompositionLocalProvider(
                     com.custom.astrion.cards.impl.LocalDockPath provides emptyList(),
                     com.custom.astrion.cards.impl.LocalDockColumns provides config.ui.dockColumns,
+                    com.custom.astrion.cards.impl.LocalDockTileHeight provides config.ui.dockTileHeight,
                 ) {
                     PageContent(
                         config.pages[pageIndex],

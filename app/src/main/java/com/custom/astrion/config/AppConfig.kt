@@ -96,6 +96,13 @@ data class UiConfig(
      */
     val dockColumns: Int = 0,
     /**
+     * Fixed dock tile height in dp, for the index AND submenus. 0 = the card's
+     * behaviour (index tiles stretch to divide the page height, submenus use
+     * `button_height`). The tablet sets it: stretched across a landscape screen
+     * the index tiles were ~3x the height of the submenu's.
+     */
+    val dockTileHeight: Int = 0,
+    /**
      * Show the "Screen-off keys" and "Stock app" sections in the swipe-up panel.
      * Both are HA100 internals -- the evdev input bridge and the OEM launcher's
      * wake lock -- and neither exists on a tablet.

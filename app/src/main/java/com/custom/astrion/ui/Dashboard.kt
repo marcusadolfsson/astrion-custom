@@ -355,9 +355,17 @@ fun Dashboard(
             // The status bar is NOT in here any more -- it is drawn at the root,
             // above the submenu overlay, so the clock stays readable while a
             // submenu covers everything else.
-            Box(modifier = Modifier.fillMaxWidth().height(HEADER_BAND)) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    headerCards.forEach { RenderCard(it, ctx) }
+            // With `dock_header_lane` set (the tablet) the header is drawn in
+            // that lane by PageContent instead, and only the status bar's
+            // height is reserved here -- so the dock tiles start at the top.
+            val headerInLane = config.ui.columns > 1 && config.ui.dockHeaderLane in 1..config.ui.columns
+            if (headerInLane) {
+                Spacer(Modifier.fillMaxWidth().height(STATUS_BAR_BAND))
+            } else {
+                Box(modifier = Modifier.fillMaxWidth().height(HEADER_BAND)) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        headerCards.forEach { RenderCard(it, ctx) }
+                    }
                 }
             }
             ConnectionBanner(connection)
@@ -396,6 +404,7 @@ fun Dashboard(
                         onScrollHandled,
                         docked = docked,
                         columns = config.ui.columns,
+                        headerLane = if (config.ui.columns > 1) config.ui.dockHeaderLane else 0,
                     )
                 }
             }
@@ -949,6 +958,8 @@ private fun PageContent(
     onScrollHandled: () -> Unit = {},
     columns: Int = 1,
     docked: Boolean = false,
+    /** Lane to draw the dock header in (UiConfig.dockHeaderLane); 0 = hoisted band. */
+    headerLane: Int = 0,
 ) {
     // A page with `dock_cards` renders those, ON OR OFF the charger.
     //
@@ -967,8 +978,8 @@ private fun PageContent(
     // every other page working untouched.
     val shownAll = (if (page.dockCards.isNotEmpty()) page.dockCards else page.cards)
         // Hoisted into the header by AstrionDashboard; drawing it here as well
-        // would render it twice.
-        .filter { it.options["dock_header"] != true }
+        // would render it twice -- unless it belongs in a lane (headerLane).
+        .filter { headerLane > 0 || it.options["dock_header"] != true }
     // `dock_index_only` cards (the now-playing row) belong to the dock INDEX.
     // A submenu needs that height for its own sixth button; with the row left in
     // place a six-item menu overflows the screen.
@@ -1025,7 +1036,8 @@ private fun PageContent(
             // unassigned section.
             var section: Int? = null
             val tagged = visible.map { card ->
-                val own = card.lane()?.takeIf { it in 1..columns }
+                val own = (if (headerLane > 0 && card.options["dock_header"] == true) headerLane else card.lane())
+                    ?.takeIf { it in 1..columns }
                 // Only a TAGGED separator switches lanes. An untagged one
                 // continues the current section, so "Lights in lane 2" carries
                 // Shades and Climate with it and each new section does not have
@@ -1044,11 +1056,18 @@ private fun PageContent(
                 var flowDrawn = false
                 while (lane <= columns) {
                     if (lane in claimed) {
-                        LaneColumn(
-                            resolved.filter { it.second == lane }.map { it.first },
-                            ctx,
-                            Modifier.weight(1f),
-                        )
+                        // Header cards in their lane get a small inset: there
+                        // is no status bar overlapping them here, unlike the band.
+                        androidx.compose.runtime.CompositionLocalProvider(
+                            com.custom.astrion.cards.impl.LocalHeaderInset provides
+                                if (lane == headerLane) 8 else null
+                        ) {
+                            LaneColumn(
+                                resolved.filter { it.second == lane }.map { it.first },
+                                ctx,
+                                Modifier.weight(1f),
+                            )
+                        }
                         lane++
                     } else {
                         // Consecutive unclaimed lanes merge into ONE grid, so a

@@ -90,7 +90,7 @@ class WeatherHeaderCard : CardRenderer {
                 // its top at 86px -- 62dp. That also clears the room indicator,
                 // which hangs 17px lower than the clock and would otherwise be
                 // clipped by the temperature.
-                .padding(start = 18.dp, end = 18.dp, top = 62.dp, bottom = 4.dp),
+                .padding(start = 18.dp, end = 18.dp, top = (LocalHeaderInset.current ?: 62).dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(

@@ -270,6 +270,8 @@ object DashboardLoader {
                 ?: d.dockColumns).coerceIn(0, 6),
             dockTileHeight = ((o["dock_tile_height"] as? JsonPrimitive)?.content?.toIntOrNull()
                 ?: d.dockTileHeight).coerceIn(0, 600),
+            dockHeaderLane = ((o["dock_header_lane"] as? JsonPrimitive)?.content?.toIntOrNull()
+                ?: d.dockHeaderLane).coerceIn(0, 6),
             deviceInternals = (o["device_internals"] as? JsonPrimitive)?.content
                 ?.toBooleanStrictOrNull() ?: d.deviceInternals,
             // Clamped: a stray 0 or a negative would divide the layout out of

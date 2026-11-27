@@ -103,6 +103,13 @@ data class UiConfig(
      */
     val dockTileHeight: Int = 0,
     /**
+     * Multi-lane only: draw the dock header (now playing / weather) at the top
+     * of THIS lane instead of as a full-width band. 0 = full-width band (the
+     * remotes). The tablet puts it over the remote deck (lane 3), so the dock
+     * tiles start at the top of the screen.
+     */
+    val dockHeaderLane: Int = 0,
+    /**
      * Show the "Screen-off keys" and "Stock app" sections in the swipe-up panel.
      * Both are HA100 internals -- the evdev input bridge and the OEM launcher's
      * wake lock -- and neither exists on a tablet.

@@ -56,6 +56,13 @@ import com.custom.astrion.cards.CardRenderer
 import com.custom.astrion.ha.ServiceCall
 
 /**
+ * Top inset (dp) for the dock header cards when they are drawn IN A LANE rather
+ * than as the full-width band under the status bar (UiConfig.dockHeaderLane).
+ * null = the band, where the card's own `top_inset` (46) clears the status bar.
+ */
+val LocalHeaderInset = androidx.compose.runtime.compositionLocalOf<Int?> { null }
+
+/**
  * Media player card with two layouts:
  *  - "compact" (default): a single row — round album art, title/artist, and
  *    prev / play-pause / next / vol- / vol+ controls. Blurred art background.
@@ -356,7 +363,7 @@ class MediaPlayerCard : CardRenderer {
                     // down toward the timeline, the background does not move at
                     // all. Artwork and title now group with the bar they belong
                     // to instead of floating midway between it and the clock.
-                    top = config.int("top_inset", 46).dp,
+                    top = (LocalHeaderInset.current ?: config.int("top_inset", 46)).dp,
                     bottom = config.int("bottom_inset", 4).dp,
                 ),
             horizontalArrangement = Arrangement.spacedBy(10.dp),

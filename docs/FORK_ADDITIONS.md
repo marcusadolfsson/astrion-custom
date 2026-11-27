@@ -1464,3 +1464,36 @@ The app targeted Android 8.1 and crashed instantly on anything recent.
   and the app fell back to its compiled-in demo; and the legacy path is now read
   once to seed the new one, so an existing device keeps its layout across the
   upgrade.
+
+## Reliability and battery (1.35.x)
+
+Ported by hand from upstream `baes-cloud/astrion-dashboard`, which was
+re-architected after this fork, so none of it cherry-picks. Measured on
+an HA100 only where stated.
+
+- **HA connection.** Reconnects back off from 3 s to 60 s (it was a flat
+  3 s forever) and start at once on display-on and network-up. Sockets
+  are matched by epoch, so a late failure from a dead socket can no longer
+  mark a live one as failed. After an HA restart the app reconnects
+  instead of sitting half-closed, and a watchdog catches stuck handshakes.
+  It asks for `coalesce_messages` and uses OkHttp's ping as the only
+  heartbeat. Tested on a unit: a 20 s Wi-Fi drop retried at 3, 6 and 12 s
+  and was back 5 s after Wi-Fi returned.
+- **Offline presses expire.** Calls that set a state (`turn_on`,
+  `select_*`, `set_*`, `volume_set`, covers) replay for 30 s. Scripts,
+  remote commands and toggles replay for 5 s, enough for the reconnect
+  after a wake but never a backlog.
+- **Screen-off.** Thirty seconds after the screen goes dark the HA
+  subscription narrows to what hotkeys, overlays and the page and day
+  entities read (117 to 7 entities on our layout) and widens again on wake.
+  The motion sensor is registered only while dark. The screen-state poll
+  and the bridge status loop run only when needed, and every clock
+  follows one `ACTION_TIME_TICK`.
+- **Keys.** `KeyDispatcher` handles tap, hold (0.8 s, was 1.5 s) and
+  double-tap, with a new `doubleHotkeys:` list (global or per page, same
+  shape as `hotkeys:`). The input bridge feeds it both DOWN and UP, so a
+  press on a dark screen can be a hold as well as a tap. A key with a
+  double binding delays its single tap by 280 ms.
+- **Paused players.** A paused player's position-only updates no longer
+  redraw the UI. Now-playing art is decoded at 480 px.
+- Unit tests live in `app/src/test` (`./gradlew testReleaseUnitTest`).

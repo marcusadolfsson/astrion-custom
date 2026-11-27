@@ -3,6 +3,7 @@ package com.custom.astrion
 import android.app.Application
 import com.custom.astrion.cards.CardRegistry
 import com.custom.astrion.cards.impl.BubbleLightCard
+import com.custom.astrion.cards.impl.RemoteDeckCard
 import com.custom.astrion.cards.impl.BubbleClimateCard
 import com.custom.astrion.cards.impl.BubbleSelectCard
 import com.custom.astrion.cards.impl.ButtonGridCard
@@ -58,6 +59,7 @@ class AstrionApp : Application() {
             PictureElementsCard(),
             RowCard(),
             MonitorCard(),
+            RemoteDeckCard(),
             ButtonGridCard(),
             PlexCard(),
             SpeakerGroupCard(),

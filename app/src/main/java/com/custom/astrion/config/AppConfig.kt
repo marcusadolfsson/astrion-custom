@@ -89,6 +89,13 @@ data class UiConfig(
      */
     val columns: Int = 1,
     /**
+     * Tiles per row in the dock index, overriding each dock_menu's own
+     * `columns`. 0 = use the card's value (2 on the remotes). The tablet's
+     * landscape lanes fit 3 big buttons across, but the dock_menu cards are
+     * SHARED with the remotes, so the device -- not the card -- has to say so.
+     */
+    val dockColumns: Int = 0,
+    /**
      * Show the "Screen-off keys" and "Stock app" sections in the swipe-up panel.
      * Both are HA100 internals -- the evdev input bridge and the OEM launcher's
      * wake lock -- and neither exists on a tablet.

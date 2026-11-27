@@ -97,6 +97,9 @@ object DockMenuState {
  */
 val LocalDockPath = androidx.compose.runtime.compositionLocalOf<List<String>?> { null }
 
+/** Device-level override for the index's tiles per row; 0 = the card's own. See UiConfig.dockColumns. */
+val LocalDockColumns = androidx.compose.runtime.compositionLocalOf { 0 }
+
 /**
  * Dock menu -- nested grids of large buttons for a remote in its cradle.
  *
@@ -151,7 +154,7 @@ class DockMenuCard : CardRenderer {
     @Composable
     override fun Render(config: CardConfig, ctx: CardContext) {
         val menus = (config.options["menus"] as? List<Map<String, Any?>>) ?: emptyList()
-        val columns = config.int("columns", 2).coerceAtLeast(1)
+        val columns = (LocalDockColumns.current.takeIf { it > 0 } ?: config.int("columns", 2)).coerceAtLeast(1)
 
         // `button_height` is the FULL-HEIGHT size, used whenever the index has
         // the screen to itself. `compact_when` names the same condition the

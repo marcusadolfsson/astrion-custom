@@ -266,6 +266,8 @@ object DashboardLoader {
         return UiConfig(
             orientation = (o["orientation"] as? JsonPrimitive)?.content ?: d.orientation,
             columns = (o["columns"] as? JsonPrimitive)?.content?.toIntOrNull() ?: d.columns,
+            dockColumns = ((o["dock_columns"] as? JsonPrimitive)?.content?.toIntOrNull()
+                ?: d.dockColumns).coerceIn(0, 6),
             deviceInternals = (o["device_internals"] as? JsonPrimitive)?.content
                 ?.toBooleanStrictOrNull() ?: d.deviceInternals,
             // Clamped: a stray 0 or a negative would divide the layout out of

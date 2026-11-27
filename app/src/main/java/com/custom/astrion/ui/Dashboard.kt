@@ -385,7 +385,8 @@ fun Dashboard(
                 // nothing under the overlay moves, appears or disappears while
                 // you are in a menu, so backing out reveals rather than rebuilds.
                 CompositionLocalProvider(
-                    com.custom.astrion.cards.impl.LocalDockPath provides emptyList()
+                    com.custom.astrion.cards.impl.LocalDockPath provides emptyList(),
+                    com.custom.astrion.cards.impl.LocalDockColumns provides config.ui.dockColumns,
                 ) {
                     PageContent(
                         config.pages[pageIndex],
@@ -411,7 +412,10 @@ fun Dashboard(
         // underneath is the index exactly as it was left -- header included,
         // nothing remounted, nothing re-measured.
         val submenuPage = config.pages.getOrNull(pagerState.currentPage)
-        if (com.custom.astrion.cards.impl.DockMenuState.inSubmenu &&
+        // Single-lane screens only. On a multi-lane screen (the tablet) the
+        // submenu opens IN PLACE in the flow lanes -- see PageContent -- so the
+        // lanes beside it (the remote deck) stay usable instead of being covered.
+        if (config.ui.columns <= 1 && com.custom.astrion.cards.impl.DockMenuState.inSubmenu &&
             submenuPage != null && submenuPage.dockCards.isNotEmpty()) {
             DockSubmenuOverlay(submenuPage, ctx)
         }
@@ -1054,7 +1058,30 @@ private fun PageContent(
                         while (lane <= columns && lane !in claimed) { span++; lane++ }
                         if (!flowDrawn) {
                             flowDrawn = true
-                            FlowGrid(flowCards, ctx, gridState, span, Modifier.weight(span.toFloat()))
+                            if (page.dockCards.isNotEmpty()) {
+                                // A dock page's flow area is a plain Column, not
+                                // the lazy staggered grid: dock_menu fills the
+                                // height it is given, and a lazy container hands
+                                // its children an INFINITE height. It also
+                                // renders the LIVE menu path (LocalDockPath =
+                                // null) rather than the index forced by the
+                                // pager, so a submenu opens here, in place.
+                                androidx.compose.runtime.CompositionLocalProvider(
+                                    com.custom.astrion.cards.impl.LocalDockPath provides null
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(span.toFloat())
+                                            .fillMaxHeight()
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        flowCards.forEach { RenderCard(it, ctx) }
+                                    }
+                                }
+                            } else {
+                                FlowGrid(flowCards, ctx, gridState, span, Modifier.weight(span.toFloat()))
+                            }
                         } else {
                             Spacer(Modifier.weight(span.toFloat()))
                         }

@@ -682,7 +682,20 @@ class MainActivity : ComponentActivity() {
         override fun onDisplayChanged(displayId: Int) {
             if (displayId != android.view.Display.DEFAULT_DISPLAY) return
             val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
-            if (dm.getDisplay(displayId)?.state == android.view.Display.STATE_OFF) noteDark()
+            when (dm.getDisplay(displayId)?.state) {
+                android.view.Display.STATE_OFF -> noteDark()
+                // The display reports ON well before ACTION_SCREEN_ON reaches us
+                // (that broadcast can trail by seconds after a long sleep), so
+                // start the reconnect and widen the subscription here. The
+                // broadcast still runs both again; each is a no-op the second
+                // time. Idea from dckiller51/astrion-custom-dashboard 1.5.x
+                // (reimplemented, not copied: that fork is GPL-3.0).
+                android.view.Display.STATE_ON -> if (!screenLit.value) {
+                    client.reconnectNow()
+                    onScreenOn()
+                }
+                else -> {}
+            }
         }
     }
 

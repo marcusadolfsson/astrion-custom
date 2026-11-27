@@ -1,16 +1,20 @@
 package com.custom.astrion.ha
 
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -37,7 +41,7 @@ import java.util.concurrent.atomic.AtomicInteger
  *   3. Server sends   { type: "auth_ok" }  (or "auth_invalid")
  *   4. We call        get_states  to seed the entity cache
  *   5. We             subscribe_events (state_changed) for live updates
- *   6. Heartbeat via  { type: "ping" } / { type: "pong" }
+ *   6. Heartbeat via  WebSocket ping frames (OkHttp's pingInterval)
  *
  * Because it's the stock protocol, this app needs nothing from Sanytron's
  * cloud or their custom integration to function — only a reachable HA instance
@@ -53,19 +57,93 @@ class HaClient(
 ) {
     companion object {
         private const val TAG = "HaClient"
-        private const val PING_INTERVAL_MS = 30_000L
         private const val PUBLISH_INTERVAL_MS = 120L
 
-        /** Cap on messages held while unauthenticated -- see send(). */
-        private const val MAX_QUEUED = 32
+        /** Cap on service calls held while not connected -- see callService(). */
+        private const val MAX_QUEUED = 20
+
+        /**
+         * A call made while offline is still sent on reconnect if it is younger
+         * than this -- and only if it [ServiceCall.replaysSafely]. The queue used
+         * to have no age limit at all, so a press made during a long outage fired
+         * minutes or hours later. Upstream 9789288.
+         */
+        internal const val SAFE_MAX_AGE_MS = 30_000L
+
+        /**
+         * The same for calls that step or flip something (scripts, remote
+         * commands, toggles). Long enough to cover the re-handshake after the
+         * screen comes on, which is when nearly all of these are raised; short
+         * enough that a backlog never replays.
+         */
+        internal const val UNSAFE_MAX_AGE_MS = 5_000L
+
+        /** How long a request (browse, forecast) waits for the socket to authenticate. */
+        private const val CONNECT_WAIT_MS = 15_000L
+
+        // Reconnect backoff: 3 s, 6 s, 12 s ... capped at a minute. It used to be
+        // a flat 3 s forever, i.e. ~1,200 connection attempts an hour all night
+        // whenever HA was down, each one waking the radio. Upstream 539b9b7.
+        internal const val RECONNECT_MIN_MS = 3_000L
+        internal const val RECONNECT_MAX_MS = 60_000L
+        private const val AUTH_FAILED_RETRY_MS = 60_000L
+
+        private const val WATCHDOG_TICK_MS = 10_000L
+        /** Longer than this opening or authenticating means the attempt is dead. */
+        internal const val STUCK_HANDSHAKE_MS = 45_000L
+        /** Authenticated but no seed for this long: HA is wedged or the reply was lost. */
+        internal const val STUCK_SEED_MS = 90_000L
+        /** In ERROR past the longest backoff: the retry itself went missing. */
+        internal const val STUCK_ERROR_MS = RECONNECT_MAX_MS + 30_000L
+
+        internal fun backoffMs(attempts: Int): Long =
+            (RECONNECT_MIN_MS shl attempts.coerceIn(0, 5)).coerceAtMost(RECONNECT_MAX_MS)
+
+        /**
+         * Whether a connection that has sat in [state] for [forMs] needs a fresh
+         * connect. DISCONNECTED is on purpose; AUTH_FAILED has its own slow retry.
+         * Upstream 3fb4bb4 / 326397f.
+         */
+        internal fun isStuck(state: ConnectionState, awaitingSeed: Boolean, forMs: Long): Boolean = when (state) {
+            ConnectionState.CONNECTING, ConnectionState.AUTHENTICATING -> forMs >= STUCK_HANDSHAKE_MS
+            ConnectionState.CONNECTED -> awaitingSeed && forMs >= STUCK_SEED_MS
+            ConnectionState.ERROR -> forMs >= STUCK_ERROR_MS
+            ConnectionState.DISCONNECTED, ConnectionState.AUTH_FAILED -> false
+        }
+
+        /** Whether a queued call raised [ageMs] ago is still worth sending. */
+        internal fun stillWanted(call: ServiceCall, ageMs: Long): Boolean =
+            ageMs <= if (call.replaysSafely) SAFE_MAX_AGE_MS else UNSAFE_MAX_AGE_MS
+
+        private val PLAYHEAD_ATTRS = setOf("media_position", "media_position_updated_at")
+
+        /**
+         * A diff that only moves the playhead of a player that isn't playing.
+         * Upstream saw a paused Cast/Plex session send one about four times a
+         * second, all day: nothing on screen changes for them, but each one
+         * republished the whole entity map. Kept in the store, not published.
+         * Upstream 261b280.
+         */
+        internal fun isPlayheadNoise(plus: JsonObject?, minus: JsonObject?, state: String): Boolean {
+            if (state == "playing" || plus == null) return false
+            if ((minus?.get("a") as? JsonArray)?.isNotEmpty() == true) return false
+            // "lu" (last_updated) and "c" (context) come with every diff.
+            if (plus.keys.any { it != "a" && it != "lu" && it != "c" }) return false
+            val attrs = plus["a"] as? JsonObject ?: return false
+            return attrs.keys.all { it in PLAYHEAD_ATTRS }
+        }
     }
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val idCounter = AtomicInteger(1)
 
+    // The only heartbeat. There was a second, app-level HA `ping` every 30 s on
+    // top of OkHttp's 20 s one; each wakes the Wi-Fi radio, and only this one
+    // actually notices a dead socket (a missing pong fails the connection).
+    // Upstream 64b6830.
     private val http = OkHttpClient.Builder()
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
@@ -74,7 +152,20 @@ class HaClient(
         .callTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    private var socket: WebSocket? = null
+    @Volatile private var socket: WebSocket? = null
+
+    /**
+     * Bumped on every (re)connect. Each socket's listener carries the epoch it
+     * was made for and ignores everything once a newer one exists. There used
+     * to be ONE listener for every socket and connect() never closed the old
+     * one, so a late failure from a dead socket could mark a live connection
+     * ERROR and stack a second socket on top of it. Upstream 3fb4bb4.
+     */
+    @Volatile private var epoch = 0
+    private val connectLock = Any()
+    private var reconnectJob: Job? = null
+    /** Consecutive failed connects, for backoff; reset on auth_ok. */
+    @Volatile private var reconnectAttempts = 0
 
     /** Outstanding request/response commands (e.g. browse_media), keyed by id. */
     private val pending = ConcurrentHashMap<Int, CompletableDeferred<JsonObject>>()
@@ -82,8 +173,9 @@ class HaClient(
     /** True only between auth_ok and the socket closing -- see send(). */
     @Volatile private var authed = false
 
-    /** Messages raised before the handshake completed, flushed on auth_ok. */
-    private val outbox = java.util.concurrent.ConcurrentLinkedQueue<JsonObject>()
+    private class Queued(val at: Long, val call: ServiceCall)
+    /** Service calls raised while not connected; flushed on auth_ok. */
+    private val outbox = ArrayDeque<Queued>()
 
     private val _connection = MutableStateFlow(ConnectionState.DISCONNECTED)
     val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
@@ -92,7 +184,18 @@ class HaClient(
     // subscribe_entities (server-side filtered, compressed deltas) instead of
     // pulling and tracking the whole instance. Empty = legacy whole-instance mode.
     @Volatile private var subscribedEntities: Set<String> = emptySet()
+    /**
+     * While non-null, the live subscription is narrowed to these instead of
+     * [subscribedEntities] -- see [setDarkEntities].
+     */
+    @Volatile private var darkEntities: Set<String>? = null
+    /** The set the live subscription was actually made with. */
+    @Volatile private var subscribedWith: Set<String>? = null
     @Volatile private var subId: Int? = null
+    /** Request id of the legacy subscribe_events, when that path is used. */
+    @Volatile private var legacySubId: Int? = null
+    /** True from subscribing until its first (seed) event. */
+    @Volatile private var awaitingSeed = false
 
     private val _entities = MutableStateFlow<EntityMap>(emptyMap())
     /** Live map of every entity's current state. Cards observe this. */
@@ -101,9 +204,16 @@ class HaClient(
     // Working store updated on every event; published to _entities at most once
     // per PUBLISH_INTERVAL_MS so a chatty sensor (e.g. mmWave radar at several
     // Hz) can't force the whole UI to repaint faster than the SoC can handle.
+    //
+    // Scheduled by the event itself rather than by a loop polling a dirty flag
+    // every 120 ms for the app's whole life: nothing runs at all while HA is
+    // quiet. Upstream 64b6830.
     private val entityStore = ConcurrentHashMap<String, EntityState>()
-    @Volatile private var entitiesDirty = false
-    @Volatile private var publisherStarted = false
+    private val publishScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    init {
+        scope.launch { watchConnection() }
+    }
 
     // ---- public API ---------------------------------------------------------
 
@@ -113,11 +223,22 @@ class HaClient(
             _connection.value = ConnectionState.DISCONNECTED
             return
         }
-        _connection.value = ConnectionState.CONNECTING
-        val wsUrl = toWebSocketUrl(baseUrl)
-        Log.i(TAG, "Connecting to $wsUrl")
-        val req = Request.Builder().url(wsUrl).build()
-        socket = http.newWebSocket(req, listener)
+        synchronized(connectLock) {
+            val conn = ++epoch
+            reconnectJob?.cancel()
+            // Retire any previous socket first. Its listener belongs to an older
+            // epoch and ignores what it hears, so this cannot loop.
+            socket?.cancel()
+            authed = false
+            failPending()
+            _connection.value = ConnectionState.CONNECTING
+            val wsUrl = toWebSocketUrl(baseUrl)
+            Log.i(TAG, "Connecting to $wsUrl")
+            val req = Request.Builder().url(wsUrl).build()
+            // With no network, onFailure can fire before newWebSocket returns, so
+            // callbacks are matched by epoch, not by comparing with `socket`.
+            socket = http.newWebSocket(req, listener(conn))
+        }
     }
 
     /**
@@ -128,27 +249,118 @@ class HaClient(
         val next = ids.toSet()
         if (next == subscribedEntities) return
         subscribedEntities = next
-        if (_connection.value == ConnectionState.CONNECTED) {
-            subId?.let { old ->
-                send(buildJsonObject {
-                    put("id", idCounter.getAndIncrement())
-                    put("type", "unsubscribe_events")
-                    put("subscription", old)
-                })
-            }
-            entityStore.keys.retainAll(next)
-            subscribe()
+        entityStore.keys.retainAll(next + darkEntities.orEmpty())
+        resubscribeIfChanged()
+    }
+
+    /**
+     * Narrow the live subscription while the screen is dark (null: back to the
+     * layout's full set).
+     *
+     * With the screen off nothing is drawn, but the layout's subscription still
+     * carries every change to every card's entities, and each packet wakes the
+     * Wi-Fi radio and the CPU. MainActivity narrows it to what the activity
+     * itself reads with the screen off (hotkeys, overlays, page and day
+     * entities) a little after the screen goes dark, and widens it again on
+     * wake. The seed that re-subscribing brings refreshes everything that was
+     * missed meanwhile. Upstream 64b6830.
+     */
+    fun setDarkEntities(ids: Set<String>?) {
+        if (ids == darkEntities) return
+        darkEntities = ids
+        resubscribeIfChanged()
+    }
+
+    private fun effectiveEntities(): Set<String> = darkEntities ?: subscribedEntities
+
+    private fun resubscribeIfChanged() {
+        if (_connection.value != ConnectionState.CONNECTED) return
+        if (effectiveEntities() == subscribedWith) return
+        unsubscribeCurrent()
+        subscribe()
+    }
+
+    private fun unsubscribeCurrent() {
+        listOfNotNull(subId, legacySubId).forEach { old ->
+            send(buildJsonObject {
+                put("id", idCounter.getAndIncrement())
+                put("type", "unsubscribe_events")
+                put("subscription", old)
+            })
         }
+        subId = null
+        legacySubId = null
     }
 
     fun disconnect() {
-        socket?.close(1000, "client closing")
-        socket = null
-        _connection.value = ConnectionState.DISCONNECTED
+        synchronized(connectLock) {
+            epoch++
+            reconnectJob?.cancel()
+            authed = false
+            _connection.value = ConnectionState.DISCONNECTED
+            socket?.close(1000, "client closing")
+            socket = null
+            failPending()
+        }
+    }
+
+    /** Stop everything for good; for a client being replaced by a new one. */
+    fun shutdown() {
+        disconnect()
+        scope.cancel()
+    }
+
+    /**
+     * The network went away: on this Wi-Fi-only remote the socket is dead, but
+     * nothing would notice until the next ping failed -- up to 30 s of taps into
+     * a live-looking screen. Fail it now; the backoff and [onNetworkAvailable]
+     * bring it back. Upstream 326397f.
+     */
+    fun onNetworkLost() {
+        when (_connection.value) {
+            ConnectionState.CONNECTED, ConnectionState.CONNECTING, ConnectionState.AUTHENTICATING -> {
+                Log.w(TAG, "Network lost, dropping the socket")
+                socket?.cancel()
+            }
+            else -> {}
+        }
+    }
+
+    /** The network came (back) up: skip whatever is left of the backoff. */
+    fun onNetworkAvailable() {
+        when (_connection.value) {
+            ConnectionState.ERROR, ConnectionState.AUTH_FAILED -> {
+                reconnectAttempts = 0
+                connect()
+            }
+            else -> {}
+        }
+    }
+
+    /**
+     * Answer every waiting request now, as a failure, rather than leave each
+     * caller to sit out its own 8 s timeout on a socket that is gone.
+     */
+    private fun failPending() {
+        if (pending.isEmpty()) return
+        pending.keys.toList().forEach { id -> pending.remove(id)?.complete(SOCKET_LOST) }
+    }
+
+    private val SOCKET_LOST = buildJsonObject {
+        put("success", false)
+        put("error", buildJsonObject { put("code", "socket_lost") })
     }
 
     /** Fire a HA service call, e.g. light.toggle on light.kitchen. */
     fun callService(call: ServiceCall) {
+        if (!authed) {
+            synchronized(outbox) {
+                outbox.addLast(Queued(SystemClock.elapsedRealtime(), call))
+                // Dropping the oldest keeps the most recent intent.
+                while (outbox.size > MAX_QUEUED) outbox.removeFirst()
+            }
+            return
+        }
         val target = buildJsonObject {
             call.entityId?.let { put("entity_id", it) }
         }
@@ -273,6 +485,7 @@ class HaClient(
         contentId: String? = null,
         contentType: String? = null,
     ): JsonObject? {
+        if (!awaitConnected()) return null
         val id = idCounter.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
@@ -295,6 +508,7 @@ class HaClient(
      * (each item: datetime, condition, temperature, templow), or null.
      */
     suspend fun getForecast(entityId: String, forecastType: String = "daily"): JsonArray? {
+        if (!awaitConnected()) return null
         val id = idCounter.getAndIncrement()
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
@@ -327,82 +541,140 @@ class HaClient(
 
     // ---- internals ----------------------------------------------------------
 
-    private val listener = object : WebSocketListener() {
+    /**
+     * Wait (bounded) until the socket is authenticated. Anything sent before
+     * auth_ok poisons the handshake (see send()), so a request made while
+     * (re)connecting -- a card loading at startup -- waits rather than going out
+     * early. It used to be queued with its id, which worked until the queue
+     * stopped holding anything but service calls.
+     */
+    private suspend fun awaitConnected(): Boolean =
+        _connection.value == ConnectionState.CONNECTED ||
+            withTimeoutOrNull(CONNECT_WAIT_MS) {
+                connection.first { it == ConnectionState.CONNECTED }
+            } != null
+
+    /** Callbacks for connection [conn]; anything from an older one is ignored. */
+    private fun listener(conn: Int) = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (conn != epoch) return
             Log.i(TAG, "Socket open, waiting for auth_required")
             authed = false
             _connection.value = ConnectionState.AUTHENTICATING
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (conn != epoch) return
             try {
-                val obj = json.parseToJsonElement(text).jsonObject
-                when (obj["type"]?.jsonPrimitive?.content) {
-                    "auth_required" -> sendAuth()
-                    "auth_ok" -> onAuthOk()
-                    "auth_invalid" -> _connection.value = ConnectionState.AUTH_FAILED
-                    "result" -> {
-                        // Route replies to an awaiting command if one matches this
-                        // id; otherwise treat it as the get_states seed.
-                        val id = obj["id"]?.jsonPrimitive?.intOrNull
-                        val waiter = id?.let { pending.remove(it) }
-                        if (waiter != null) waiter.complete(obj) else onResult(obj)
+                // One message, or several in an array once coalesce_messages is on.
+                when (val el = json.parseToJsonElement(text)) {
+                    is JsonArray -> el.forEach { m ->
+                        // One bad message must not take the rest of its frame with it.
+                        try {
+                            (m as? JsonObject)?.let { handleMessage(webSocket, it) }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "onMessage handler error", e)
+                        }
                     }
-                    "event" -> onEvent(obj)
-                    "pong" -> { /* heartbeat ok */ }
+                    is JsonObject -> handleMessage(webSocket, el)
+                    else -> {}
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "onMessage parse error", e)
             }
         }
 
+        private fun handleMessage(webSocket: WebSocket, obj: JsonObject) {
+            when (obj["type"]?.jsonPrimitive?.content) {
+                "auth_required" -> sendAuth(webSocket)
+                "auth_ok" -> onAuthOk()
+                "auth_invalid" -> _connection.value = ConnectionState.AUTH_FAILED
+                "result" -> {
+                    // Route replies to an awaiting command if one matches this
+                    // id; otherwise treat it as the get_states seed.
+                    val id = obj["id"]?.jsonPrimitive?.intOrNull
+                    val waiter = id?.let { pending.remove(it) }
+                    if (waiter != null) waiter.complete(obj) else onResult(obj)
+                }
+                "event" -> onEvent(obj)
+                "pong" -> { /* heartbeat ok */ }
+            }
+        }
+
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (conn != epoch) return
             Log.e(TAG, "Socket failure", t)
             authed = false
-            _connection.value = ConnectionState.ERROR
+            failPending()
+            // Keep AUTH_FAILED if that is why it hung up; it has its own slow retry.
+            if (_connection.value != ConnectionState.AUTH_FAILED) _connection.value = ConnectionState.ERROR
             scheduleReconnect()
         }
 
+        /**
+         * HA is closing the socket (a restart). OkHttp only reports onClosed once
+         * our side has closed too, so without this the connection sat half-closed,
+         * looking CONNECTED, until a ping went unanswered. Upstream 3fb4bb4.
+         */
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            webSocket.close(1000, null)
+        }
+
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            if (conn != epoch) return
             Log.w(TAG, "Socket closed $code $reason")
             authed = false
-            if (_connection.value != ConnectionState.DISCONNECTED) scheduleReconnect()
+            failPending()
+            when (_connection.value) {
+                ConnectionState.DISCONNECTED -> {}
+                // HA refused the token and hung up: keep saying so, retry slowly.
+                ConnectionState.AUTH_FAILED -> scheduleReconnect()
+                // This used to leave the state as it was (usually CONNECTED), and
+                // scheduleReconnect only acts on ERROR -- so after an HA restart
+                // the remote looked connected and never reconnected at all.
+                else -> {
+                    _connection.value = ConnectionState.ERROR
+                    scheduleReconnect()
+                }
+            }
         }
     }
 
-    private fun sendAuth() {
+    private fun sendAuth(webSocket: WebSocket) {
         val msg = buildJsonObject {
             put("type", "auth")
             put("access_token", token)
         }
         // NOTE: auth message must NOT include an id (HA rejects it otherwise).
-        socket?.send(msg.toString())
+        webSocket.send(msg.toString())
     }
 
     private fun onAuthOk() {
         Log.i(TAG, "Authenticated")
         authed = true
+        reconnectAttempts = 0
         _connection.value = ConnectionState.CONNECTED
-        startPublisher()
+        // Lets HA put several messages in one frame (a JSON array) when they are
+        // ready together: fewer radio wake-ups and fewer reads. An HA too old to
+        // know the command answers with an error and carries on. Upstream 326397f.
+        send(buildJsonObject {
+            put("id", idCounter.getAndIncrement())
+            put("type", "supported_features")
+            put("features", buildJsonObject { put("coalesce_messages", 1) })
+        })
         subscribe()
-        startHeartbeat()
         // After subscribe(), so the queued calls follow the subscription rather
         // than racing it for the connection's first result ids.
         flushOutbox()
     }
 
-    /** Coalesce entity updates: publish the store to the StateFlow at a bounded rate. */
-    private fun startPublisher() {
-        if (publisherStarted) return
-        publisherStarted = true
+    /** Coalesce entity updates: publish the store at most every PUBLISH_INTERVAL_MS. */
+    private fun schedulePublish() {
+        if (publishScheduled.getAndSet(true)) return
         scope.launch {
-            while (true) {
-                kotlinx.coroutines.delay(PUBLISH_INTERVAL_MS)
-                if (entitiesDirty) {
-                    entitiesDirty = false
-                    _entities.value = HashMap(entityStore)
-                }
-            }
+            kotlinx.coroutines.delay(PUBLISH_INTERVAL_MS)
+            publishScheduled.set(false)
+            _entities.value = HashMap(entityStore)
         }
     }
 
@@ -413,7 +685,9 @@ class HaClient(
      * been parsed yet (so the app still works before the first config load).
      */
     private fun subscribe() {
-        val ids = subscribedEntities
+        val ids = effectiveEntities()
+        subscribedWith = ids
+        awaitingSeed = true
         if (ids.isEmpty()) {
             requestStates()
             subscribeStateChanges()
@@ -438,25 +712,14 @@ class HaClient(
     }
 
     private fun subscribeStateChanges() {
+        val id = idCounter.getAndIncrement()
+        legacySubId = id
         val msg = buildJsonObject {
-            put("id", idCounter.getAndIncrement())
+            put("id", id)
             put("type", "subscribe_events")
             put("event_type", "state_changed")
         }
         send(msg)
-    }
-
-    private fun startHeartbeat() {
-        scope.launch {
-            while (_connection.value == ConnectionState.CONNECTED) {
-                kotlinx.coroutines.delay(PING_INTERVAL_MS)
-                val ping = buildJsonObject {
-                    put("id", idCounter.getAndIncrement())
-                    put("type", "ping")
-                }
-                send(ping)
-            }
-        }
     }
 
     /** Result of get_states arrives as an array in the `result` field. */
@@ -473,6 +736,7 @@ class HaClient(
                 lastUpdated = e["last_updated"]?.jsonPrimitive?.content,
             )
         }
+        awaitingSeed = false
         // Seed is important — publish immediately so the first frame has data.
         _entities.value = HashMap(entityStore)
     }
@@ -487,6 +751,11 @@ class HaClient(
      *  - subscribe_events state_changed (legacy whole-instance): data.new_state.
      */
     private fun onEvent(obj: JsonObject) {
+        // Only the live subscription's events. One retired by a re-subscribe
+        // (the screen-off narrowing does this) can still deliver a late frame,
+        // and its stale "a" seed would overwrite fresher state.
+        val id = obj["id"]?.jsonPrimitive?.intOrNull
+        if (id != null && id != subId && id != legacySubId) return
         val event = obj["event"]?.jsonObject ?: return
 
         // ---- compressed (filtered) format ----
@@ -504,11 +773,14 @@ class HaClient(
                     lastUpdated = o["lu"]?.jsonPrimitive?.contentOrNull,
                 )
             }
+            var meaningful = added != null || removed != null
             changed?.forEach { (entityId, el) ->
                 val o = el as? JsonObject ?: return@forEach
                 val prev = entityStore[entityId]
                 val plus = o["+"] as? JsonObject
                 val minus = o["-"] as? JsonObject
+                val newState = plus?.get("s")?.jsonPrimitive?.contentOrNull ?: prev?.state ?: "unknown"
+                if (!isPlayheadNoise(plus, minus, newState)) meaningful = true
                 // Merge attributes: start from what we have, apply +, drop -.
                 val attrs = LinkedHashMap<String, JsonElement>(prev?.attributes ?: emptyMap())
                 (plus?.get("a") as? JsonObject)?.forEach { (k, v) -> attrs[k] = v }
@@ -517,7 +789,7 @@ class HaClient(
                 }
                 entityStore[entityId] = EntityState(
                     entityId = entityId,
-                    state = plus?.get("s")?.jsonPrimitive?.contentOrNull ?: prev?.state ?: "unknown",
+                    state = newState,
                     attributes = JsonObject(attrs),
                     lastChanged = plus?.get("lc")?.jsonPrimitive?.contentOrNull ?: prev?.lastChanged,
                     lastUpdated = plus?.get("lu")?.jsonPrimitive?.contentOrNull ?: prev?.lastUpdated,
@@ -527,10 +799,11 @@ class HaClient(
                 (el as? JsonPrimitive)?.contentOrNull?.let { entityStore.remove(it) }
             }
             // The first "a" batch IS the seed, so publish it straight away.
-            if (added != null && _entities.value.isEmpty()) {
+            if (added != null && (awaitingSeed || _entities.value.isEmpty())) {
+                awaitingSeed = false
                 _entities.value = HashMap(entityStore)
-            } else {
-                entitiesDirty = true
+            } else if (meaningful) {
+                schedulePublish()
             }
             return
         }
@@ -546,7 +819,7 @@ class HaClient(
             lastChanged = newState["last_changed"]?.jsonPrimitive?.content,
             lastUpdated = newState["last_updated"]?.jsonPrimitive?.content,
         )
-        entitiesDirty = true // published by the coalescing publisher loop
+        schedulePublish()
     }
 
     /**
@@ -569,17 +842,21 @@ class HaClient(
      */
     private fun send(msg: JsonObject) {
         if (!authed) {
-            while (outbox.size >= MAX_QUEUED) outbox.poll()
-            outbox.add(msg)
+            // Only service calls are queued (in callService, with their age).
+            // Subscriptions are re-made on auth_ok anyway, and requests wait in
+            // awaitConnected.
+            Log.w(TAG, "Not connected; dropped ${msg["type"]}")
             return
         }
         socket?.send(msg.toString())
     }
 
     private fun flushOutbox() {
-        while (true) {
-            val msg = outbox.poll() ?: break
-            socket?.send(msg.toString())
+        val now = SystemClock.elapsedRealtime()
+        val queued = synchronized(outbox) { outbox.toList().also { outbox.clear() } }
+        queued.forEach { q ->
+            if (stillWanted(q.call, now - q.at)) callService(q.call)
+            else Log.i(TAG, "Dropped stale ${q.call.domain}.${q.call.service} from ${(now - q.at) / 1000} s ago")
         }
     }
 
@@ -610,17 +887,54 @@ class HaClient(
             ConnectionState.CONNECTED,
             ConnectionState.CONNECTING,
             ConnectionState.AUTHENTICATING -> return
-            else -> connect()
+            else -> {
+                reconnectAttempts = 0
+                connect()
+            }
         }
     }
 
+    /** Retry with backoff: 3 s, 6 s, 12 s ... up to a minute while HA is unreachable. */
     private fun scheduleReconnect() {
-        scope.launch {
+        synchronized(connectLock) {
+            val authFailed = _connection.value == ConnectionState.AUTH_FAILED
+            val wait = if (authFailed) AUTH_FAILED_RETRY_MS else backoffMs(reconnectAttempts++)
+            reconnectJob?.cancel()
+            reconnectJob = scope.launch {
+                kotlinx.coroutines.delay(wait)
+                when (_connection.value) {
+                    ConnectionState.ERROR, ConnectionState.AUTH_FAILED -> connect()
+                    else -> {}
+                }
+            }
+        }
+    }
+
+    /**
+     * Last line of defence after an HA outage: whatever path left the socket
+     * half-open or lost the retry, reconnect rather than show a frozen screen
+     * until someone reboots the remote. Measured on elapsedRealtime so time
+     * spent in deep sleep still counts. The tick itself is not a wake-up: a
+     * coroutine delay does not wake a suspended CPU. Upstream 3fb4bb4.
+     */
+    private suspend fun watchConnection() {
+        var key: List<Any?>? = null
+        var since = 0L
+        while (true) {
+            kotlinx.coroutines.delay(WATCHDOG_TICK_MS)
+            val now = SystemClock.elapsedRealtime()
             val state = _connection.value
-            kotlinx.coroutines.delay(if (state == ConnectionState.AUTH_FAILED) 60_000 else 3_000)
-            when (_connection.value) {
-                ConnectionState.ERROR, ConnectionState.AUTH_FAILED -> connect()
-                else -> {}
+            val seedWait = awaitingSeed && state == ConnectionState.CONNECTED
+            val current = listOf(state, epoch, subId, legacySubId, seedWait)
+            if (current != key) {
+                key = current
+                since = now
+                continue
+            }
+            if (isStuck(state, seedWait, now - since)) {
+                Log.w(TAG, "Watchdog: $state for ${(now - since) / 1000} s (awaiting seed: $seedWait), reconnecting")
+                key = null
+                connect()
             }
         }
     }

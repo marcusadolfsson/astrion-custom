@@ -77,7 +77,29 @@ data class ServiceCall(
     val entityId: String? = null,
     val data: Map<String, JsonElement> = emptyMap(),
 ) {
+    /**
+     * Safe to send late, after a Wi-Fi blip: it SETS a state rather than
+     * stepping or flipping one. Ten queued volume-ups or D-pad presses, or a
+     * toggle someone already undid by hand, do the wrong thing when they all
+     * land at once on reconnect. Scripts are never in this set: nearly every
+     * hotkey here is a script, and most of them step something.
+     *
+     * Ported from upstream (baes-cloud/astrion-dashboard 9789288). Upstream
+     * drops the unsafe ones outright; we still send them if the reconnect is
+     * quick (see HaClient.UNSAFE_MAX_AGE_MS), because the common case here is a
+     * press on a remote that is still re-handshaking after the screen came on.
+     */
+    val replaysSafely: Boolean
+        get() = domain !in NEVER_REPLAY_DOMAINS && service in REPLAY_SERVICES
+
     companion object {
+        private val NEVER_REPLAY_DOMAINS = setOf("script", "remote", "androidtv", "button", "input_button", "lock")
+        private val REPLAY_SERVICES = setOf(
+            "turn_on", "turn_off", "select_source", "select_option",
+            "set_temperature", "set_hvac_mode", "set_fan_mode", "set_value",
+            "open_cover", "close_cover", "set_cover_position", "volume_set",
+        )
+
         /**
          * Build a ServiceCall from plain values (String / Number / Boolean),
          * wrapping them as JSON primitives. Keeps card code readable:

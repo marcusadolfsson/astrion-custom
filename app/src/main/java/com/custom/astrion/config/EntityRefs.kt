@@ -54,8 +54,8 @@ object EntityRefs {
         // Page-scoped hotkeys too, not just the global list: a binding that only
         // exists on one page still names an entity, and missing it leaves that
         // card permanently blank (see the over-collect bias noted above).
-        val allHotkeys = config.hotkeys + config.longHotkeys +
-            config.pages.flatMap { it.hotkeys + it.longHotkeys }
+        val allHotkeys = config.hotkeys + config.longHotkeys + config.doubleHotkeys +
+            config.pages.flatMap { it.hotkeys + it.longHotkeys + it.doubleHotkeys }
         allHotkeys.forEach { hk ->
             hk.entityId?.let { if (ENTITY_ID.matches(it)) out.add(it) }
             walk(hk.data, out)
@@ -80,6 +80,35 @@ object EntityRefs {
         config.ui.kioskPinEntity.let { if (ENTITY_ID.matches(it)) out.add(it) }
         // Status view cards are off the pager but still subscribe like any others.
         config.status?.cards?.forEach { walk(it.options, out) }
+        return out
+    }
+
+    /**
+     * The entities the ACTIVITY reads with the screen dark: what hotkeys,
+     * overlays, page following and the screensaver's day/night switch look at.
+     * The live subscription narrows to these while nothing is drawn -- see
+     * HaClient.setDarkEntities. Card entities are left out on purpose; the
+     * full subscription comes back, with a fresh seed, the moment the screen
+     * does.
+     */
+    fun collectDark(config: AppConfig): Set<String> {
+        val out = sortedSetOf<String>()
+        (listOfNotNull(config.overlay) + config.pages.mapNotNull { it.overlay }).forEach { o ->
+            listOfNotNull(o.volumeEntity, o.muteEntity).forEach {
+                if (ENTITY_ID.matches(it)) out.add(it)
+            }
+            o.condition?.let { walk(it.options, out) }
+        }
+        val allHotkeys = config.hotkeys + config.longHotkeys + config.doubleHotkeys +
+            config.pages.flatMap { it.hotkeys + it.longHotkeys + it.doubleHotkeys }
+        allHotkeys.forEach { hk ->
+            hk.entityId?.let { if (ENTITY_ID.matches(it)) out.add(it) }
+            walk(hk.data, out)
+        }
+        config.pageEntity?.let { if (ENTITY_ID.matches(it)) out.add(it) }
+        (listOf(config.screensaver) + config.screensaver.devices.values).forEach { sv ->
+            sv.dayEntity?.let { if (ENTITY_ID.matches(it)) out.add(it) }
+        }
         return out
     }
 

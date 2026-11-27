@@ -27,8 +27,8 @@ android {
         // headroom while covering the device; targetSdk stays modern.
         minSdk = 26
         targetSdk = 34
-        versionCode = 216
-        versionName = "1.33.0"
+        versionCode = 220
+        versionName = "1.35.0"
 
         buildConfigField("String", "HA_URL", "\"${secret("haUrl", "http://YOUR_HA_IP:8123")}\"")
         buildConfigField("String", "HA_TOKEN", "\"${secret("haToken", "YOUR_LONG_LIVED_ACCESS_TOKEN")}\"")
@@ -47,6 +47,13 @@ android {
                 keyPassword = secret("releaseKeyPassword", "")
             }
         }
+    }
+
+    // Plain JVM tests for the pure logic (key timing, reconnect policy). The
+    // android.jar stubs return defaults rather than throwing, so a stray
+    // Log.i in the code under test is harmless.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     buildTypes {
@@ -94,4 +101,6 @@ dependencies {
 
     // OkHttp provides the WebSocket transport.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

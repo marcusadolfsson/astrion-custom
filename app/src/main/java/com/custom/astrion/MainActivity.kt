@@ -55,6 +55,10 @@ import com.custom.astrion.input.AdbStatus
 import com.custom.astrion.input.HardwareKey
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import android.app.admin.DevicePolicyManager
@@ -62,6 +66,8 @@ import android.content.ComponentName
 import com.custom.astrion.bridge.BridgeClient
 import com.custom.astrion.ha.BatteryReporter
 import com.custom.astrion.input.HardwareKeyRouter
+import com.custom.astrion.input.KeyDispatcher
+import com.custom.astrion.input.KeyTimers
 import com.custom.astrion.input.SleepAdminReceiver
 import com.custom.astrion.ui.Dashboard
 import com.custom.astrion.ui.OpenOverlays
@@ -87,7 +93,6 @@ class MainActivity : ComponentActivity() {
         const val KEY_TAG = "AstrionKeys"
 
         // Hold this long for a button's long-press action to fire.
-        const val LONG_PRESS_MS = 1500L
 
         /**
          * Smoothing factor for the gravity estimate, 0..1 (higher = faster).
@@ -129,11 +134,7 @@ class MainActivity : ComponentActivity() {
         // not serve both a remote on a side table and two that live in a bed.
     }
 
-    // Long-press timing state.
     private val keyHandler = Handler(Looper.getMainLooper())
-    private var pendingLong: Runnable? = null
-    private var activeLongKey = -1
-    private var longFired = false
 
     // Motion-wake: a wake-up accelerometer wakes the screen when the remote is
     // lifted/moved. Only wakes the CPU on actual motion, so it's cheap at rest.
@@ -600,6 +601,101 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private var dayWatch: kotlinx.coroutines.Job? = null
+
+    /**
+     * Driven by the entity itself rather than re-read every 30 s: the client
+     * publishes only when something changed, and this acts only when the day
+     * entity's state did. Restarted whenever [client] is replaced.
+     */
+    private fun startDayWatch() {
+        dayWatch?.cancel()
+        val c = client
+        dayWatch = lifecycleScope.launch {
+            c.entities
+                .map { m -> saverCfg().dayEntity?.let { m[it]?.state } }
+                .distinctUntilChanged()
+                .collect { if (screensaverOn) applyDockDisplay() }
+        }
+    }
+
+    /** Mirrors the display for loops that only matter while it is lit. */
+    private val screenLit = MutableStateFlow(true)
+
+    /**
+     * Narrow the HA subscription a little after the screen goes dark -- see
+     * HaClient.setDarkEntities. Not at once: a remote put down and picked
+     * straight back up would pay for a full re-seed for nothing.
+     */
+    private val narrowWhenDark = Runnable {
+        client.setDarkEntities(EntityRefs.collectDark(dashboard.config))
+    }
+
+    private fun onScreenOn() {
+        screenLit.value = true
+        keyHandler.removeCallbacks(narrowWhenDark)
+        client.setDarkEntities(null)
+        disarmMotion()
+    }
+
+    private fun onScreenOff() {
+        screenLit.value = false
+        noteDark()
+        keyHandler.removeCallbacks(narrowWhenDark)
+        keyHandler.postDelayed(narrowWhenDark, DARK_NARROW_MS)
+        armMotion()
+    }
+
+    /**
+     * Record that the display is dark, and watch for it coming back.
+     *
+     * This replaces a poll of isInteractive every 150 ms for the app's whole
+     * life, screen on included. The cached value only has to be right at the
+     * instant a dark press arrives, so it is set false here (from the
+     * broadcast, and earlier still from the display listener) and polled only
+     * while the screen is off -- where the poll is free, since a suspended CPU
+     * runs no timers. The poll ends the moment the screen is back on.
+     */
+    private fun noteDark() {
+        interactiveSample = false
+        if (interactivePoll?.isActive == true) return
+        interactivePoll = lifecycleScope.launch {
+            val pm = getSystemService(POWER_SERVICE) as PowerManager
+            while (true) {
+                if (pm.isInteractive) {
+                    // Recorded here too: this is up to a full broadcast earlier
+                    // than ACTION_SCREEN_ON, which is what made screenOnAt
+                    // useless for judging the press that caused it.
+                    screenOnAt = SystemClock.elapsedRealtime()
+                    interactiveSample = true
+                    break
+                }
+                delay(150)
+            }
+        }
+    }
+    private var interactivePoll: kotlinx.coroutines.Job? = null
+
+    private val displayListener = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+            val dm = getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager
+            if (dm.getDisplay(displayId)?.state == android.view.Display.STATE_OFF) noteDark()
+        }
+    }
+
+    /**
+     * Network up/down straight to the client, so a dropped Wi-Fi association
+     * fails the socket at once instead of after a missed ping, and a returning
+     * one skips the rest of the reconnect backoff.
+     */
+    private val networkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) { client.onNetworkAvailable() }
+        override fun onLost(network: android.net.Network) { client.onNetworkLost() }
+    }
+
     private val screenWatcher = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             when (i?.action) {
@@ -616,8 +712,12 @@ class MainActivity : ComponentActivity() {
                     // reconnect backoff is exactly the "connection error" flash
                     // that greets you on wake. Ask for it now instead.
                     client.reconnectNow()
+                    onScreenOn()
                 }
-                Intent.ACTION_SCREEN_OFF -> screenOffAt = SystemClock.elapsedRealtime()
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenOffAt = SystemClock.elapsedRealtime()
+                    onScreenOff()
+                }
                 Intent.ACTION_POWER_CONNECTED -> { setCharging(true); onDocked() }
                 Intent.ACTION_POWER_DISCONNECTED -> { setCharging(false); onUndocked() }
             }
@@ -711,6 +811,20 @@ class MainActivity : ComponentActivity() {
 
     private val keyRouter = HardwareKeyRouter()
 
+    /** Tap / hold / double timing for both key paths -- Android's and the bridge's. */
+    private val keyDispatcher by lazy {
+        KeyDispatcher(
+            router = keyRouter,
+            timers = object : KeyTimers {
+                override fun postDelayed(r: Runnable, delayMs: Long) { keyHandler.postDelayed(r, delayMs) }
+                override fun remove(r: Runnable) { keyHandler.removeCallbacks(r) }
+            },
+            isPageJump = { k ->
+                shortFor(k)?.let { it.page != null && it.service == null && it.action == null && it.scrollTo == null } == true
+            },
+        )
+    }
+
     /**
      * How long after the display lights that a keypress still counts as having
      * arrived in the dark. Android's wake and our evdev read race, so the press
@@ -718,6 +832,9 @@ class MainActivity : ComponentActivity() {
      * has already flipped true.
      */
     private val WAKE_GRACE_MS = 900L
+
+    /** How long the screen stays dark before the HA subscription narrows. */
+    private val DARK_NARROW_MS = 30_000L
 
     /**
      * Keys allowed to act without waking the screen.
@@ -878,8 +995,10 @@ class MainActivity : ComponentActivity() {
                 (!interactiveSample) || justWoke
             },
             onQuietHandled = { sleepScreen() },
-        ) { key ->
-            keyRouter.shortHandlerFor(key)?.invoke()
+        ) { key, down ->
+            // DOWN and UP both, so a press that began dark can be a hold or a
+            // double as well as a tap. See KeyDispatcher.
+            keyDispatcher.handle(key, if (down) KeyEvent.ACTION_DOWN else KeyEvent.ACTION_UP, 0)
         }
     }
 
@@ -1300,37 +1419,28 @@ class MainActivity : ComponentActivity() {
         // a remote that went to its clock at dusk would still be at the daytime
         // level at 3am -- which is the exact failure the two levels exist to
         // prevent. Only acts on a change, and only while the clock is showing.
-        lifecycleScope.launch {
-            var last: String? = null
-            while (true) {
-                val e = saverCfg().dayEntity
-                val now = e?.let { client.entities.value[it]?.state }
-                if (now != last) {
-                    last = now
-                    if (screensaverOn) applyDockDisplay()
-                }
-                delay(30_000)
-            }
+        startDayWatch()
+        // The interactive cache: see noteDark. Seeded from the real state, and
+        // the display listener marks it dark as early as Android can tell us.
+        if (!(getSystemService(POWER_SERVICE) as PowerManager).isInteractive) {
+            screenLit.value = false
+            noteDark()
+            armMotion()
         }
-        // The interactive cache. 150ms costs a boolean read per tick and is
-        // the whole fix for a waking press being judged by the state it caused.
-        lifecycleScope.launch {
-            val pm = getSystemService(POWER_SERVICE) as PowerManager
-            while (true) {
-                val now = pm.isInteractive
-                // Record the transition here too: this is up to a full broadcast
-                // earlier than ACTION_SCREEN_ON, which is what made screenOnAt
-                // useless for judging the press that caused it.
-                if (now && !interactiveSample) screenOnAt = SystemClock.elapsedRealtime()
-                interactiveSample = now
-                delay(150)
-            }
-        }
+        (getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager)
+            .registerDisplayListener(displayListener, keyHandler)
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .registerDefaultNetworkCallback(networkCallback)
+        }.onFailure { Log.w(KEY_TAG, "network callback not registered", it) }
         // Poll the client's flag for display only. A StateFlow would be tidier,
         // but the bridge is deliberately not load-bearing and this costs one
-        // comparison a second.
+        // comparison a second -- and only while the screen is lit, since all it
+        // feeds is what the screen shows (and a count posted to HA, which can
+        // wait for the next wake).
         lifecycleScope.launch {
             while (true) {
+                screenLit.first { it }
                 if (bridgeConnected != bridge.connected) bridgeConnected = bridge.connected
                 // Re-read the flag file rather than trusting our own last write:
                 // the bridge is a separate process and the file is the contract
@@ -1425,8 +1535,9 @@ class MainActivity : ComponentActivity() {
                 haUrl = conn.url
                 Toast.makeText(this, "Connection saved — reconnecting", Toast.LENGTH_SHORT).show()
                 // Reconnect with the new credentials, then close setup.
-                client.disconnect()
+                client.shutdown()
                 client = HaClient(baseUrl = conn.url, token = conn.token)
+                startDayWatch()
                 client.connect()
                 syncFromHa()
                 stopSetupServer()
@@ -1568,6 +1679,7 @@ class MainActivity : ComponentActivity() {
     private class Bindings(
         val short: Map<HardwareKey, HotkeyConfig>,
         val long: Map<HardwareKey, HotkeyConfig>,
+        val double: Map<HardwareKey, HotkeyConfig> = emptyMap(),
     )
 
     private var globalBindings = Bindings(emptyMap(), emptyMap())
@@ -1588,9 +1700,9 @@ class MainActivity : ComponentActivity() {
     /** Rebuild both binding tables from the live config, then (re)bind the router. */
     private fun rebuildBindings() {
         val cfg = dashboard.config
-        globalBindings = Bindings(index(cfg.hotkeys), index(cfg.longHotkeys))
+        globalBindings = Bindings(index(cfg.hotkeys), index(cfg.longHotkeys), index(cfg.doubleHotkeys))
         pageBindings = cfg.pages.associate { p ->
-            p.name.lowercase() to Bindings(index(p.hotkeys), index(p.longHotkeys))
+            p.name.lowercase() to Bindings(index(p.hotkeys), index(p.longHotkeys), index(p.doubleHotkeys))
         }
         bindHotkeys()
     }
@@ -1617,6 +1729,9 @@ class MainActivity : ComponentActivity() {
     private fun longFor(k: HardwareKey): HotkeyConfig? =
         activeBindings()?.long?.get(k) ?: globalBindings.long[k]
 
+    private fun doubleFor(k: HardwareKey): HotkeyConfig? =
+        activeBindings()?.double?.get(k) ?: globalBindings.double[k]
+
     /** The VOICE config for the page being shown, over the global one. */
     private fun effectiveVoice(): VoiceConfig? =
         dashboard.config.voice.mergedWith(activePage()?.voice)
@@ -1634,6 +1749,7 @@ class MainActivity : ComponentActivity() {
      * instant, which is a stronger guarantee than keeping two tables in step.
      */
     private fun bindHotkeys() {
+        keyDispatcher.cancelPending()
         keyRouter.clear()
         val shortKeys = globalBindings.short.keys + pageBindings.values.flatMap { it.short.keys }
         val longKeys = globalBindings.long.keys + pageBindings.values.flatMap { it.long.keys }
@@ -1650,6 +1766,10 @@ class MainActivity : ComponentActivity() {
         }
         longKeys.forEach { key ->
             keyRouter.onLong(key) { longFor(key)?.let { runHotkey(it) } ?: false }
+        }
+        val doubleKeys = globalBindings.double.keys + pageBindings.values.flatMap { it.double.keys }
+        doubleKeys.forEach { key ->
+            keyRouter.onDouble(key) { doubleFor(key)?.let { runHotkey(it) } ?: false }
         }
     }
 
@@ -1700,7 +1820,7 @@ class MainActivity : ComponentActivity() {
      * Physical buttons arrive as standard KeyEvents. We intercept here to run
      * tap-vs-hold logic:
      *  - keys with a long-press binding fire their SHORT action on release (if
-     *    released before LONG_PRESS_MS) or their LONG action once held past it;
+     *    released before KeyDispatcher.LONG_PRESS_MS) or their LONG action once held past it;
      *  - keys without a long binding fire immediately on each down (so volume
      *    etc. still repeat while held).
      */
@@ -1721,58 +1841,18 @@ class MainActivity : ComponentActivity() {
             dismissOverlay()
             return true
         }
-        val shortH = keyRouter.shortHandler(code)
-        val longH = keyRouter.longHandler(code)
+        val key = HardwareKey.fromKeyCode(code)
 
         // Unmapped: log/toast for diagnosis, then let the OS handle it.
-        if (shortH == null && longH == null) {
+        if (!keyDispatcher.isBound(key)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                 Log.i(KEY_TAG, "keyCode=$code (${KeyEvent.keyCodeToString(code)})")
                 if (DEBUG_KEYS) Toast.makeText(this, "Unmapped key: $code", Toast.LENGTH_SHORT).show()
             }
             return super.dispatchKeyEvent(event)
         }
-
-        when (event.action) {
-            KeyEvent.ACTION_DOWN -> {
-                if (longH != null) {
-                    // Long-capable: start the hold timer on first press, ignore repeats.
-                    if (event.repeatCount == 0) {
-                        cancelPendingLong()
-                        longFired = false
-                        activeLongKey = code
-                        val r = Runnable {
-                            longFired = true
-                            longH.invoke()
-                        }
-                        pendingLong = r
-                        keyHandler.postDelayed(r, LONG_PRESS_MS)
-                    }
-                } else {
-                    // Short-only. Repeats fire again for level-triggered keys
-                    // (volume, channel); edge-triggered ones fire once per press.
-                    if (event.repeatCount == 0 || keyRouter.repeatsWhileHeld(code)) {
-                        shortH?.invoke()
-                    }
-                }
-                return true
-            }
-            KeyEvent.ACTION_UP -> {
-                if (longH != null && code == activeLongKey) {
-                    cancelPendingLong()
-                    activeLongKey = -1
-                    // Released before the hold threshold → it was a tap.
-                    if (!longFired) shortH?.invoke()
-                }
-                return true
-            }
-        }
+        if (keyDispatcher.handle(key, event.action, event.repeatCount)) return true
         return super.dispatchKeyEvent(event)
-    }
-
-    private fun cancelPendingLong() {
-        pendingLong?.let { keyHandler.removeCallbacks(it) }
-        pendingLong = null
     }
 
     // ---- motion wake --------------------------------------------------------
@@ -1816,12 +1896,36 @@ class MainActivity : ComponentActivity() {
         motionSensor = sensorManager?.getSensorList(Sensor.TYPE_ACCELEROMETER)
             ?.firstOrNull { it.isWakeUpSensor }
             ?: sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        motionSensor?.let {
-            // UI rate (~60ms), not NORMAL (~200ms). A 1-second window holds ~16
-            // samples instead of ~5, which is what makes "N hits in a window"
-            // able to tell a flick from a bump at all.
-            sensorManager?.registerListener(motionListener, it, SensorManager.SENSOR_DELAY_UI)
-        }
+        // Registered only while the screen is off -- see armMotion.
+    }
+
+    private var motionArmed = false
+
+    /**
+     * Listen for motion only while the screen is dark. It used to listen at UI
+     * rate from launch to destroy, screen on included, where the only thing it
+     * can do -- wake the screen -- returns at once. Upstream 539b9b7.
+     *
+     * Re-arming starts the gravity estimate afresh. It has to: with the
+     * listener off while the screen was lit, the old estimate describes the
+     * last time the screen went dark, not now. The settle window in
+     * wakeScreen still covers the tail of the remote being put down.
+     */
+    private fun armMotion() {
+        val sensor = motionSensor ?: return
+        if (motionArmed) return
+        gx = 0f; gy = 0f; gz = 0f
+        motionHits = 0
+        // UI rate (~60ms), not NORMAL (~200ms). A 1-second window holds ~16
+        // samples instead of ~5, which is what makes "N hits in a window"
+        // able to tell a flick from a bump at all.
+        motionArmed = sensorManager?.registerListener(motionListener, sensor, SensorManager.SENSOR_DELAY_UI) == true
+    }
+
+    private fun disarmMotion() {
+        if (!motionArmed) return
+        sensorManager?.unregisterListener(motionListener)
+        motionArmed = false
     }
 
     private fun wakeScreen() {
@@ -1857,6 +1961,16 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         bridge.stop()
         runCatching { unregisterReceiver(screenWatcher) }
+        runCatching {
+            (getSystemService(Context.DISPLAY_SERVICE) as android.hardware.display.DisplayManager)
+                .unregisterDisplayListener(displayListener)
+        }
+        runCatching {
+            (getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
+        }
+        keyHandler.removeCallbacks(narrowWhenDark)
+        keyDispatcher.cancelPending()
         runCatching { unregisterReceiver(micProbe) }
         stopSetupServer()
         sensorManager?.unregisterListener(motionListener)

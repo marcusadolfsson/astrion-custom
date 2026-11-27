@@ -160,6 +160,8 @@ object DashboardLoader {
                             ?.map { parseHotkey(it as JsonObject) } ?: emptyList(),
                         longHotkeys = (obj["longHotkeys"] as? JsonArray)
                             ?.map { parseHotkey(it as JsonObject) } ?: emptyList(),
+                        doubleHotkeys = (obj["doubleHotkeys"] as? JsonArray)
+                            ?.map { parseHotkey(it as JsonObject) } ?: emptyList(),
                         voice = (obj["voice"] as? JsonObject)?.let { v ->
                             PageVoiceConfig(path = (v["path"] as? JsonPrimitive)?.content)
                         },
@@ -217,6 +219,7 @@ object DashboardLoader {
                 val pageEntity = (root["page_entity"] as? JsonPrimitive)?.content
                 AppConfig(
                     pages, start.coerceIn(0, pages.size - 1), hotkeys, longHotkeys,
+                    (root["doubleHotkeys"] as? JsonArray)?.map { parseHotkey(it as JsonObject) } ?: emptyList(),
                     overlay, voice, gestures, status, pageEntity,
                     parseUi(root["ui"] as? JsonObject),
                     parseMotionWake(root["motion_wake"] as? JsonObject),
@@ -409,6 +412,9 @@ object DashboardLoader {
                     if (page.longHotkeys.isNotEmpty()) {
                         put("longHotkeys", encodeHotkeys(page.longHotkeys))
                     }
+                    if (page.doubleHotkeys.isNotEmpty()) {
+                        put("doubleHotkeys", encodeHotkeys(page.doubleHotkeys))
+                    }
                     page.voice?.path?.let { p ->
                         put("voice", buildJsonObject { put("path", p) })
                     }
@@ -454,6 +460,8 @@ object DashboardLoader {
         }
         put("hotkeys", encodeHotkeys(cfg.hotkeys))
         put("longHotkeys", encodeHotkeys(cfg.longHotkeys))
+        // Only when present, so an existing layout still writes byte-identically.
+        if (cfg.doubleHotkeys.isNotEmpty()) put("doubleHotkeys", encodeHotkeys(cfg.doubleHotkeys))
     }
 
     private fun encodeHotkeys(hotkeys: List<HotkeyConfig>) = buildJsonArray {

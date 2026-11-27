@@ -59,13 +59,7 @@ class ClockWeatherCard : CardRenderer {
         val forecastRows = config.int("forecast_rows", 4)
         val calendarEntity = config.string("calendar_entity")
 
-        var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-        LaunchedEffect(Unit) {
-            while (true) {
-                now = System.currentTimeMillis()
-                delay(10_000)
-            }
-        }
+        val now by com.custom.astrion.ui.rememberMinuteClock()
         val timeFmt = remember(is24) {
             SimpleDateFormat(if (is24) "HH:mm" else "h:mm a", Locale.getDefault())
         }

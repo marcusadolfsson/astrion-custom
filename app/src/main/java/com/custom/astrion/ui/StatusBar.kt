@@ -62,15 +62,9 @@ fun StatusBar(
 ) {
     val context = LocalContext.current
 
-    // Tick every 10s rather than every second: the display only shows minutes,
-    // and this composable is alive for as long as the app is on screen.
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = System.currentTimeMillis()
-            delay(10_000)
-        }
-    }
+    // The shared minute clock: the display only shows minutes, and this
+    // composable is alive for as long as the app is on screen.
+    val now by rememberMinuteClock()
     val timeFmt = remember(is24Hour) {
         SimpleDateFormat(if (is24Hour) "HH:mm" else "h:mm a", Locale.getDefault())
     }

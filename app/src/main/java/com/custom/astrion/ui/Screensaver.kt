@@ -41,17 +41,10 @@ fun Screensaver(cfg: ScreensaverConfig) {
             .getOrElse { SimpleDateFormat("EEEE MMMM d", Locale.getDefault()) }
     }
 
-    var now by remember { mutableStateOf(Date()) }
-    LaunchedEffect(Unit) {
-        while (true) {
-            now = Date()
-            // Land just after the next minute boundary rather than polling per
-            // second: the display only shows minutes, so a second-resolution
-            // tick would be 59 recompositions an hour for nothing.
-            val ms = System.currentTimeMillis()
-            delay(60_000 - (ms % 60_000) + 50)
-        }
-    }
+    // The shared minute clock -- see MinuteClock for why a tick broadcast
+    // rather than a minute-aligned delay.
+    val nowMs by rememberMinuteClock()
+    val now = remember(nowMs) { Date(nowMs) }
 
     val tint = remember(cfg.color) { parseHex(cfg.color) }
 

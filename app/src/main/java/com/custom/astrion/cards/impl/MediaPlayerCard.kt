@@ -96,6 +96,9 @@ val LocalHeaderInset = androidx.compose.runtime.compositionLocalOf<Int?> { null 
  * is never restarted means forever. Four is enough for what you actually swipe
  * between; the blurred copies are 32px wide and cost nothing.
  */
+/** Longest edge, in px, now-playing art is decoded at. The HA100 screen is 480 px wide. */
+private const val ART_MAX_PX = 480
+
 private object ArtCache {
     private const val MAX_FULL = 4
     private const val MAX_BLUR = 8
@@ -222,7 +225,11 @@ class MediaPlayerCard : CardRenderer {
         LaunchedEffect(artPath) {
             val path = artPath ?: return@LaunchedEffect
             if (art != null) return@LaunchedEffect
-            art = ctx.client.fetchBitmap(path)?.also { ArtCache.putFull(path, it) }
+            // Decoded at about display size, not full size: a 1000-px poster is
+            // ~4 MB of bitmap on a ~6 MB heap, for a card a few hundred px wide
+            // whose background is then blurred down to 32 px anyway. Upstream
+            // e847acc.
+            art = ctx.client.fetchBitmap(path, maxPx = ART_MAX_PX)?.also { ArtCache.putFull(path, it) }
         }
 
         // Downscale off the main thread: this ran inside remember{}, i.e. during

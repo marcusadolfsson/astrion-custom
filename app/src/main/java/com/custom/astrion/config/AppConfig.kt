@@ -14,8 +14,14 @@ data class AppConfig(
     val startPage: Int = 0,
     /** Short-press button bindings. */
     val hotkeys: List<HotkeyConfig> = emptyList(),
-    /** Long-press (~500ms hold) button bindings — same shape as hotkeys. */
+    /** Long-press (0.8 s hold) button bindings — same shape as hotkeys. */
     val longHotkeys: List<HotkeyConfig> = emptyList(),
+    /**
+     * Double-tap bindings — same shape as hotkeys. A key that has one waits
+     * KeyDispatcher.DOUBLE_TAP_MS after a release before running its single
+     * tap, so only bind keys where that small delay is acceptable.
+     */
+    val doubleHotkeys: List<HotkeyConfig> = emptyList(),
     /** Optional transient volume/mute overlay. */
     val overlay: OverlayConfig? = null,
     /** Optional VOICE-key config; absent means the key does nothing. */
@@ -513,6 +519,8 @@ data class PageConfig(
     val hotkeys: List<HotkeyConfig> = emptyList(),
     /** Page-scoped long-press bindings; override the global list per key. */
     val longHotkeys: List<HotkeyConfig> = emptyList(),
+    /** Page-scoped double-tap bindings; override the global list per key. */
+    val doubleHotkeys: List<HotkeyConfig> = emptyList(),
     /** Page-scoped VOICE overrides; unset fields inherit the global `voice:`. */
     val voice: PageVoiceConfig? = null,
     /**

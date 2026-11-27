@@ -121,6 +121,7 @@ enum class HardwareKey {
 class HardwareKeyRouter {
     private val shortHandlers = mutableMapOf<HardwareKey, () -> Boolean>()
     private val longHandlers = mutableMapOf<HardwareKey, () -> Boolean>()
+    private val doubleHandlers = mutableMapOf<HardwareKey, () -> Boolean>()
     private val repeatable = mutableMapOf<HardwareKey, () -> Boolean>()
 
     /**
@@ -143,10 +144,15 @@ class HardwareKeyRouter {
         longHandlers[key] = handler
     }
 
+    fun onDouble(key: HardwareKey, handler: () -> Boolean) {
+        doubleHandlers[key] = handler
+    }
+
     /** Drop all bindings — used before rebinding from a reloaded config. */
     fun clear() {
         shortHandlers.clear()
         longHandlers.clear()
+        doubleHandlers.clear()
         repeatable.clear()
     }
 
@@ -164,6 +170,15 @@ class HardwareKeyRouter {
     fun shortHandlerFor(key: HardwareKey): (() -> Boolean)? =
         if (key == HardwareKey.UNKNOWN) null else shortHandlers[key]
 
+    fun longHandlerFor(key: HardwareKey): (() -> Boolean)? =
+        if (key == HardwareKey.UNKNOWN) null else longHandlers[key]
+
+    fun doubleHandlerFor(key: HardwareKey): (() -> Boolean)? =
+        if (key == HardwareKey.UNKNOWN) null else doubleHandlers[key]
+
+    fun repeatsWhileHeld(key: HardwareKey): Boolean =
+        key != HardwareKey.UNKNOWN && repeatable[key]?.invoke() == true
+
     fun shortHandler(code: Int): (() -> Boolean)? {
         val key = HardwareKey.fromKeyCode(code)
         return if (key == HardwareKey.UNKNOWN) null else shortHandlers[key]
@@ -172,5 +187,10 @@ class HardwareKeyRouter {
     fun longHandler(code: Int): (() -> Boolean)? {
         val key = HardwareKey.fromKeyCode(code)
         return if (key == HardwareKey.UNKNOWN) null else longHandlers[key]
+    }
+
+    fun doubleHandler(code: Int): (() -> Boolean)? {
+        val key = HardwareKey.fromKeyCode(code)
+        return if (key == HardwareKey.UNKNOWN) null else doubleHandlers[key]
     }
 }

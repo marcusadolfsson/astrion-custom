@@ -50,9 +50,19 @@ class BridgeClient(
     private val onQuietHandled: () -> Unit = {},
     /** True while the display is off; consulted at the moment a key arrives. */
     private val isDisplayOff: () -> Boolean = { false },
-    /** Invoked on the main thread for each key DOWN the bridge reports. */
-    private val onKey: (HardwareKey) -> Unit,
+    /**
+     * Invoked on the main thread for each edge of a press that began dark:
+     * `down` true for the press, false for its release. The release is what
+     * lets that press be a hold or a double instead of always a tap.
+     */
+    private val onKey: (HardwareKey, Boolean) -> Unit,
 ) {
+    /**
+     * Keys whose DOWN we acted on, so their UP is forwarded too -- whatever the
+     * screen is doing by then. Touched only on the main thread.
+     */
+    private val darkDown = mutableSetOf<HardwareKey>()
+
     @Volatile
     var connected: Boolean = false
         private set
@@ -91,7 +101,17 @@ class BridgeClient(
                         connected = true
                         Log.i(TAG, "connected to input bridge on $host:$port")
                         sock.getInputStream().bufferedReader().forEachLine { line ->
-                            parse(line)?.let { key ->
+                            val edge = parse(line) ?: return@forEachLine
+                            val key = edge.first
+                            if (!edge.second) {
+                                // A release: forward it only for a press we
+                                // acted on. Android delivers the rest itself.
+                                scope.launch(Dispatchers.Main) {
+                                    if (darkDown.remove(key)) onKey(key, false)
+                                }
+                                return@forEachLine
+                            }
+                            run {
                                 // Sampled HERE, not on the main thread: by the
                                 // time a posted block runs, Android has already
                                 // woken the display for its own copy of this
@@ -130,7 +150,8 @@ class BridgeClient(
                                     // a websocket send on a background thread,
                                     // and locking does not stop the process.
                                     if (quiet) onQuietHandled()
-                                    onKey(key)
+                                    darkDown += key
+                                    onKey(key, true)
                                 }
                             }
                         }
@@ -149,24 +170,24 @@ class BridgeClient(
     }
 
     /**
-     * `KEY <scancode> <1=down|0=up|2=repeat>`.
+     * `KEY <scancode> <1=down|0=up|2=repeat>`, as (key, isDown).
      *
-     * Down edges only. Repeats are dropped deliberately: a held key on a remote
-     * is far more often a thumb resting on it than a request to fire an action
-     * twenty times, and the on-screen path does its own repeat handling for the
-     * few keys that want it.
+     * Down and up edges. Repeats are dropped deliberately: a held key on a
+     * remote is far more often a thumb resting on it than a request to fire an
+     * action twenty times, and once the screen is on Android delivers the
+     * repeats itself to the few keys that want them.
      */
-    private fun parse(line: String): HardwareKey? {
+    private fun parse(line: String): Pair<HardwareKey, Boolean>? {
         val parts = line.trim().split(' ')
         if (parts.size != 3 || parts[0] != "KEY") return null
-        if (parts[2] != "1") return null
+        val down = when (parts[2]) { "1" -> true; "0" -> false; else -> return null }
         val scan = parts[1].toIntOrNull() ?: return null
         val key = HardwareKey.fromScanCode(scan)
         if (key == HardwareKey.UNKNOWN) {
-            Log.i(TAG, "unmapped scancode $scan (add it to HardwareKey.SCAN_MAP)")
+            if (down) Log.i(TAG, "unmapped scancode $scan (add it to HardwareKey.SCAN_MAP)")
             return null
         }
-        return key
+        return key to down
     }
 
     /** Close the socket so the bridge drops us; the blocked read then unwinds. */
